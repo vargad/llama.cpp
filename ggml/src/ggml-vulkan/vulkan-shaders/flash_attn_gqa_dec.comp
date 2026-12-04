@@ -1,0 +1,392 @@
+#version 450
+
+// Flash attention decode for large head sizes with a large GQA ratio (e.g. DeepSeek/GLM MLA:
+// HSK 576, HSV 512, 16-32 query heads per KV head). All query heads that share a KV head are
+// handled by one workgroup, so every K/V row is read once per workgroup, and the O accumulators
+// are spread over the whole workgroup (each thread owns a slice of HSV for a few rows) instead of
+// each thread holding HSV/D_split values per row, which spills registers on some GPUs.
+//
+// One workgroup processes one split_k range of KV in passes of Bc columns:
+//   1. S = Q K^T for Bc columns: K is staged through shared memory in chunks of CH dims,
+//      each thread computes one column for a group of rows.
+//   2. exact row max over the pass, online softmax rescale, P = exp(S - M) kept in shared memory.
+//   3. O += P V: each thread owns 4 consecutive dims of V for a group of rows, V is read coalesced.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint32_t WorkGroupSize = 256;
+layout (constant_id = 1) const uint32_t Br = 20;   // query rows (= gqa ratio)
+layout (constant_id = 2) const uint32_t Bc = 128;  // KV columns per pass
+layout (constant_id = 3) const uint32_t HSK = 576;
+layout (constant_id = 4) const uint32_t HSV = 512;
+layout (constant_id = 5) const uint32_t CH = 32;   // K dims staged per chunk
+layout (constant_id = 6) const uint32_t Flags = 0;
+layout (constant_id = 7) const uint32_t SC = 2;    // KV columns per thread in the S phase
+
+const bool MASK_ENABLE   = (Flags & 2) != 0;
+const bool LOGIT_SOFTCAP = (Flags & 4) != 0;
+const bool DBG_NO_S = (Flags & 64) != 0;
+const bool DBG_NO_O = (Flags & 128) != 0;
+
+layout (push_constant) uniform parameter {
+    uint32_t N;
+    uint32_t KV;
+
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t ne3;
+
+    uint32_t neq2;
+    uint32_t neq3;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t nev2;
+    uint32_t nev3;
+    uint32_t nem1;
+    uint32_t nem2;
+    uint32_t nem3;
+
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb03;
+    uint32_t nb11;
+    uint32_t nb12;
+    uint32_t nb13;
+    uint32_t nb21;
+    uint32_t nb22;
+    uint32_t nb23;
+
+    float scale;
+    float max_bias;
+    float logit_softcap;
+
+    uint32_t mask_n_head_log2;
+    float m0;
+    float m1;
+
+    uint32_t gqa_ratio;
+    uint32_t split_kv;
+    uint32_t k_num;
+} p;
+
+#define SINK_ENABLE_BIT (1<<24)
+
+layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
+layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
+layout (binding = 2) readonly buffer VV4 {f16vec4 data_vv4[];};
+layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 4) readonly buffer S {float data_s[];};
+layout (binding = 5) writeonly buffer O {float data_o[];};
+layout (binding = 5) writeonly buffer OV4 {vec4 data_ov4[];};
+
+#define NEG_FLT_MAX_OVER_2 uintBitsToFloat(0xFEFFFFFF)
+#define NEG_INF uintBitsToFloat(0xFF800000)
+const float FATTN_KQ_MAX_OFFSET = 3.0f*0.6931f;
+
+#define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
+
+// S phase mapping: SC columns per thread (strided by S_TPC), rows split into groups
+const uint32_t S_TPC = Bc / SC;
+const uint32_t S_GROUPS = WorkGroupSize / S_TPC;
+const uint32_t S_ROWS = CEIL_DIV(Br, S_GROUPS);
+
+// O phase mapping: 4 dims of V per thread, rows split into groups
+const uint32_t O_COLS = HSV / 4;
+const uint32_t O_GROUPS = WorkGroupSize / O_COLS;
+const uint32_t O_ROWS = CEIL_DIV(Br, O_GROUPS);
+
+// softmax reduction: RED threads per row
+const uint32_t RED = 8;
+const uint32_t RED_COLS = Bc / RED;
+
+// Q and K are staged per chunk of CH dims as f32, so each element is converted once.
+// Q rows are padded with zeros to the S phase row groups, so the S loop needs no row checks.
+const uint32_t BrPad = S_GROUPS * S_ROWS;
+const uint32_t Q_LOADS = CEIL_DIV(BrPad * CH / 4, WorkGroupSize);
+shared vec4 Qsh[BrPad * CH / 4];
+
+const uint32_t k_stride4 = CH / 4 + 1;
+// K staging loads per thread and chunk, the host ensures Bc * CH / 4 is a multiple of WorkGroupSize
+const uint32_t K_LOADS = Bc * CH / 4 / WorkGroupSize;
+shared vec4 Ksh[Bc * k_stride4];
+
+shared vec4 Psh[Br * Bc / 4];
+shared float redsh[Br * RED];
+shared float Msh[Br];
+shared float eMsh[Br];
+shared float Lsh[Br];
+
+void main() {
+    const uint32_t tid = gl_LocalInvocationIndex;
+
+    uint32_t gqa_iq1, split_k_index;
+    if (p.k_num > 1) {
+        gqa_iq1 = gl_WorkGroupID.x / p.k_num;
+        split_k_index = gl_WorkGroupID.x % p.k_num;
+    } else {
+        gqa_iq1 = gl_WorkGroupID.x;
+        split_k_index = 0;
+    }
+    const uint32_t iq2 = gl_WorkGroupID.y * p.gqa_ratio;
+    const uint32_t iq3 = gl_WorkGroupID.z;
+
+    const uint32_t ik2 = iq2 / (p.neq2 / p.nek2);
+    const uint32_t ik3 = iq3 / (p.neq3 / p.nek3);
+    const uint32_t iv2 = iq2 / (p.neq2 / p.nev2);
+    const uint32_t iv3 = iq3 / (p.neq3 / p.nev3);
+
+    // nb?1 are in elements, nb?2/nb?3 in bytes
+    const uint32_t q_offset4 = (gqa_iq1 * p.nb01 + (iq2 * p.nb02 + iq3 * p.nb03) / 4) / 4;
+    const uint32_t q_row4 = p.nb02 / 16;
+    const uint32_t k_offset4 = (ik2 * p.nb12 + ik3 * p.nb13) / 8;
+    const uint32_t v_offset4 = (iv2 * p.nb22 + iv3 * p.nb23) / 8;
+    const uint32_t k_stride4g = p.nb11 / 4;
+    const uint32_t v_stride4g = p.nb21 / 4;
+
+    const uint32_t KV = p.KV;
+    uint32_t m_offset = gqa_iq1 * KV;
+    if (p.nem2 != 1 || p.nem3 != 1) {
+        m_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV;
+    }
+
+    const uint32_t col_start = split_k_index * p.split_kv;
+    const uint32_t col_end = min(KV, col_start + p.split_kv);
+
+    // Q elements this thread stages, ~0 for none or padding
+    uint32_t q_src[Q_LOADS];
+    [[unroll]] for (uint32_t l = 0; l < Q_LOADS; ++l) {
+        const uint32_t i = l * WorkGroupSize + tid;
+        const uint32_t r = i / (CH / 4);
+        q_src[l] = (i < BrPad * CH / 4 && r < Br) ? q_offset4 + r * q_row4 + i % (CH / 4) : ~0u;
+    }
+    if (tid < Br) {
+        Msh[tid] = NEG_FLT_MAX_OVER_2;
+    }
+    float L = 0.0;
+
+    const uint32_t s_col = tid % S_TPC;
+    const uint32_t s_grp = tid / S_TPC;
+    const uint32_t o_d4 = tid % O_COLS;
+    const uint32_t o_grp = tid / O_COLS;
+
+    vec4 Of[O_ROWS];
+    [[unroll]] for (uint32_t i = 0; i < O_ROWS; ++i) {
+        Of[i] = vec4(0.0);
+    }
+
+    [[dont_unroll]]
+    for (uint32_t pass_start = col_start; pass_start < col_end; pass_start += Bc) {
+        float Sf[S_ROWS][SC];
+        [[unroll]] for (uint32_t i = 0; i < S_ROWS; ++i) {
+            [[unroll]] for (uint32_t j = 0; j < SC; ++j) {
+                Sf[i][j] = 0.0;
+            }
+        }
+
+        // K rows this thread stages; out of range columns are masked to -inf later, so load any valid row
+        uint32_t k_src[K_LOADS];
+        [[unroll]] for (uint32_t l = 0; l < K_LOADS; ++l) {
+            const uint32_t i = l * WorkGroupSize + tid;
+            const uint32_t col = min(pass_start + i / (CH / 4), col_end - 1);
+            k_src[l] = k_offset4 + col * k_stride4g + i % (CH / 4);
+        }
+        // the next chunk is loaded into registers while the current one is used
+        f16vec4 k_next[K_LOADS];
+        [[unroll]] for (uint32_t l = 0; l < K_LOADS; ++l) {
+            k_next[l] = data_kv4[k_src[l]];
+        }
+        vec4 q_next[Q_LOADS];
+        [[unroll]] for (uint32_t l = 0; l < Q_LOADS; ++l) {
+            q_next[l] = q_src[l] != ~0u ? data_qv4[q_src[l]] * p.scale : vec4(0.0);
+        }
+
+        [[dont_unroll]]
+        for (uint32_t k0 = 0; k0 < HSK / 4; k0 += CH / 4) {
+            barrier();
+            [[unroll]] for (uint32_t l = 0; l < K_LOADS; ++l) {
+                const uint32_t i = l * WorkGroupSize + tid;
+                Ksh[(i / (CH / 4)) * k_stride4 + i % (CH / 4)] = vec4(k_next[l]);
+            }
+            [[unroll]] for (uint32_t l = 0; l < Q_LOADS; ++l) {
+                const uint32_t i = l * WorkGroupSize + tid;
+                if (Q_LOADS * WorkGroupSize == BrPad * CH / 4 || i < BrPad * CH / 4) {
+                    Qsh[i] = q_next[l];
+                }
+            }
+            barrier();
+            if (k0 + CH / 4 < HSK / 4) {
+                [[unroll]] for (uint32_t l = 0; l < K_LOADS; ++l) {
+                    k_next[l] = data_kv4[k_src[l] + k0 + CH / 4];
+                }
+                [[unroll]] for (uint32_t l = 0; l < Q_LOADS; ++l) {
+                    q_next[l] = q_src[l] != ~0u ? data_qv4[q_src[l] + k0 + CH / 4] * p.scale : vec4(0.0);
+                }
+            }
+
+            if (!DBG_NO_S) [[unroll]] for (uint32_t d = 0; d < CH / 4; ++d) {
+                vec4 K[SC];
+                [[unroll]] for (uint32_t j = 0; j < SC; ++j) {
+                    K[j] = Ksh[(s_col + j * S_TPC) * k_stride4 + d];
+                }
+                [[unroll]] for (uint32_t i = 0; i < S_ROWS; ++i) {
+                    const uint32_t r = s_grp * S_ROWS + i;
+                    const vec4 Q = Qsh[r * (CH / 4) + d];
+                    [[unroll]] for (uint32_t j = 0; j < SC; ++j) {
+                        Sf[i][j] += dot(Q, K[j]);
+                    }
+                }
+            }
+        }
+
+        [[unroll]] for (uint32_t j = 0; j < SC; ++j) {
+            const uint32_t c = s_col + j * S_TPC;
+            const uint32_t col = pass_start + c;
+            float mval = 0.0;
+            if (col >= col_end) {
+                mval = NEG_INF;
+            } else if (MASK_ENABLE) {
+                mval = float(data_m[m_offset + col]);
+            }
+            [[unroll]] for (uint32_t i = 0; i < S_ROWS; ++i) {
+                const uint32_t r = s_grp * S_ROWS + i;
+                float s = Sf[i][j];
+                if (LOGIT_SOFTCAP) {
+                    s = p.logit_softcap * tanh(s);
+                }
+                s += mval;
+                if (r < Br) {
+                    Psh[(r * Bc + c) / 4][c % 4] = s;
+                }
+            }
+        }
+        barrier();
+
+        // row max
+        if (tid < Br * RED) {
+            const uint32_t r = tid / RED;
+            const uint32_t part = tid % RED;
+            float m = NEG_FLT_MAX_OVER_2;
+            [[unroll]] for (uint32_t c = 0; c < RED_COLS; c += 4) {
+                const vec4 s = Psh[(r * Bc + part * RED_COLS + c) / 4];
+                m = max(m, max(max(s.x, s.y), max(s.z, s.w)));
+            }
+            redsh[tid] = m;
+        }
+        barrier();
+        if (tid < Br) {
+            float m = redsh[tid * RED];
+            [[unroll]] for (uint32_t s = 1; s < RED; ++s) {
+                m = max(m, redsh[tid * RED + s]);
+            }
+            const float Mold = Msh[tid];
+            const float Mnew = max(m + FATTN_KQ_MAX_OFFSET, Mold);
+            const float eM = exp(Mold - Mnew);
+            Msh[tid] = Mnew;
+            eMsh[tid] = eM;
+            L *= eM;
+        }
+        barrier();
+
+        // P = exp(S - M)
+        if (tid < Br * RED) {
+            const uint32_t r = tid / RED;
+            const uint32_t part = tid % RED;
+            const float Mr = Msh[r];
+            float l = 0.0;
+            [[unroll]] for (uint32_t c = 0; c < RED_COLS; c += 4) {
+                const uint32_t idx = (r * Bc + part * RED_COLS + c) / 4;
+                const vec4 P = exp(Psh[idx] - Mr);
+                l += P.x + P.y + P.z + P.w;
+                Psh[idx] = P;
+            }
+            redsh[tid] = l;
+        }
+        barrier();
+        if (tid < Br) {
+            [[unroll]] for (uint32_t s = 0; s < RED; ++s) {
+                L += redsh[tid * RED + s];
+            }
+        }
+
+        // O = eM * O + P V
+        [[unroll]] for (uint32_t i = 0; i < O_ROWS; ++i) {
+            const uint32_t r = o_grp * O_ROWS + i;
+            if (r < Br) {
+                Of[i] *= eMsh[r];
+            }
+        }
+        const uint32_t pass_cols = min(Bc, col_end - pass_start);
+        if (!DBG_NO_O)
+        [[dont_unroll]]
+        for (uint32_t c = 0; c < pass_cols; c += 4) {
+            vec4 V[4];
+            [[unroll]] for (uint32_t cc = 0; cc < 4; ++cc) {
+                // P is 0 for out of range columns, load any valid row
+                const uint32_t col = min(pass_start + c + cc, col_end - 1);
+                V[cc] = vec4(data_vv4[v_offset4 + col * v_stride4g + o_d4]);
+            }
+            [[unroll]] for (uint32_t i = 0; i < O_ROWS; ++i) {
+                const uint32_t r = o_grp * O_ROWS + i;
+                if (r < Br) {
+                    const vec4 P = Psh[(r * Bc + c) / 4];
+                    Of[i] += P.x * V[0] + P.y * V[1] + P.z * V[2] + P.w * V[3];
+                }
+            }
+        }
+    }
+
+    // eMsh/Msh are rewritten below
+    barrier();
+
+    if (p.k_num > 1) {
+        const uint32_t o_offset4 = HSV * p.ne1 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3)) / 4;
+        [[unroll]] for (uint32_t i = 0; i < O_ROWS; ++i) {
+            const uint32_t r = o_grp * O_ROWS + i;
+            if (r < Br) {
+                data_ov4[o_offset4 + (iq2 + r) * HSV / 4 + o_d4] = Of[i];
+            }
+        }
+        if (tid < Br) {
+            const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3));
+            data_o[lm_offset + iq2 + tid] = L;
+            data_o[lm_offset + p.ne1 + iq2 + tid] = Msh[tid];
+        }
+        return;
+    }
+
+    if (tid < Br) {
+        float Lr = L;
+        if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
+            const float sink = data_s[iq2 + tid];
+            const float Mr = Msh[tid];
+            float ms = 1.0f;
+            float vs = 1.0f;
+            if (sink > Mr) {
+                ms = exp(Mr - sink);
+            } else {
+                vs = exp(sink - Mr);
+            }
+            eMsh[tid] = ms;
+            Lr = Lr * ms + vs;
+        } else {
+            eMsh[tid] = 1.0f;
+        }
+        Lsh[tid] = Lr == 0.0 ? 0.0 : 1.0 / Lr;
+    }
+    barrier();
+
+    const uint32_t o_offset4 = (gqa_iq1 * p.ne1 * HSV + iq3 * p.ne2 * p.ne1 * HSV) / 4;
+    const float FLT_MAX = uintBitsToFloat(0x7F7FFFFF);
+    [[unroll]] for (uint32_t i = 0; i < O_ROWS; ++i) {
+        const uint32_t r = o_grp * O_ROWS + i;
+        if (r < Br) {
+            const vec4 o = clamp(Of[i] * (eMsh[r] * Lsh[r]), -FLT_MAX, FLT_MAX);
+            data_ov4[o_offset4 + (iq2 + r) * HSV / 4 + o_d4] = o;
+        }
+    }
+}

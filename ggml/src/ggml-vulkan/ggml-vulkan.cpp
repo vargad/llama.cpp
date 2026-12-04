@@ -1264,6 +1264,9 @@ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events) {
     );
 }
 
+// Workgroup size of flash_attn_gqa_dec.comp
+static const uint32_t FA_GQA_DEC_WG = getenv("FAG_WG") ? atoi(getenv("FAG_WG")) : 512;
+
 static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc, bool kv_rows) {
 
     vk_fa_tuning_params result{};
@@ -1330,6 +1333,26 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // 40x slower; at large KV a single dispatch can then exceed the Windows GPU timeout.
     if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
         result.block_rows = std::min(result.block_rows, 8u);
+    }
+
+    // Same on Intel with head sizes above 256 (e.g. MLA 576/512): 8 rows per workgroup spill
+    // registers and run about 20x slower than 4 rows.
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && (hsk > 256 || hsv > 256)) {
+        result.block_rows = std::min(result.block_rows, 4u);
+    }
+
+    { // TEMP tuning overrides
+        auto env = [](const char * n, uint32_t & v) { if (const char * s = getenv(n)) { v = (uint32_t) atoi(s); } };
+        const char * which = n_rows <= 8 ? "D" : "P";
+        char name[64];
+        snprintf(name, sizeof(name), "FA%s_BR", which); env(name, result.block_rows);
+        snprintf(name, sizeof(name), "FA%s_BC", which); env(name, result.block_cols);
+        snprintf(name, sizeof(name), "FA%s_RS", which); env(name, result.row_split);
+        snprintf(name, sizeof(name), "FA%s_DS", which); env(name, result.d_split);
+        snprintf(name, sizeof(name), "FA%s_WG", which); env(name, result.workgroup_size);
+        uint32_t st = result.shmem_staging; snprintf(name, sizeof(name), "FA%s_ST", which); env(name, st); result.shmem_staging = st;
+        uint32_t sg = result.disable_subgroups ? 0 : 1;
+        snprintf(name, sizeof(name), "FA%s_SG", which); env(name, sg); result.disable_subgroups = sg == 0;
     }
 
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
@@ -3850,6 +3873,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 #endif
+
+    if (device->fp16) {
+        for (auto &it : device->pipeline_fa_gqa_dec) {
+            const auto & key = it.first;
+            ggml_vk_create_pipeline(device, it.second, "fa_gqa_dec", fa_gqa_dec_len, fa_gqa_dec_data, "main", 8, sizeof(vk_flash_attn_push_constants), {1, 1, 1},
+                                    {FA_GQA_DEC_WG, key[2], key[3], key[0], key[1], key[4], key[5] & 0xFFFF, key[5] >> 16}, 1, true, getenv("FAG_SGS") != nullptr, getenv("FAG_SGS") ? atoi(getenv("FAG_SGS")) : 0);
+        }
+    }
 
     for (auto &it : device->pipeline_fa_mask_opt) {
         auto BrBc = it.first;
@@ -9578,14 +9609,25 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // N=32 avoids the cm1 prefill block_rows doubling
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
-    const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
+    const uint32_t max_gqa = getenv("FA_FOLD") ? atoi(getenv("FA_FOLD")) : std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    // When the gqa ratio doesn't fit in one block (e.g. GLM-4.7-Flash MLA: 20 q heads per kv head),
+    // fold the largest divisor of it that does. The shader derives the kv head from neq2/nek2,
+    // so a partial fold still shares the K/V loads between the folded heads.
+    uint32_t gqa_fold = qk_ratio;
+    if (gqa_fold > max_gqa) {
+        gqa_fold = max_gqa;
+        while (gqa_fold > 1 && qk_ratio % gqa_fold != 0) {
+            gqa_fold--;
+        }
+    }
+
+    if (N <= 8 && gqa_fold > 1 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
         // and change addressing calculations to index Q's dimension 2.
-        gqa_ratio = qk_ratio;
+        gqa_ratio = gqa_fold;
         N = gqa_ratio;
         workgroups_y /= gqa_ratio;
     }
@@ -9685,6 +9727,102 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         nbk3_eff = (uint32_t)((uint64_t)HSK * KV * nek2 * sizeof(ggml_fp16_t));
         nbv2_eff = (uint32_t)((uint64_t)HSV * KV * sizeof(ggml_fp16_t));
         nbv3_eff = (uint32_t)((uint64_t)HSV * KV * nev2 * sizeof(ggml_fp16_t));
+    }
+
+    // Decode with large heads and a large gqa ratio (e.g. GLM/DeepSeek MLA, 576/512 with 20 q heads per kv head):
+    // all q heads of a kv head in one workgroup, O spread over the workgroup. See flash_attn_gqa_dec.comp.
+    {
+        static const int gqa_dec_env = getenv("GGML_VK_FA_GQA_DEC") ? atoi(getenv("GGML_VK_FA_GQA_DEC")) : -1;
+        const uint32_t dec_Bc = getenv("FAG_BC") ? atoi(getenv("FAG_BC")) : 128;
+        const uint32_t dec_CH = getenv("FAG_CH") ? atoi(getenv("FAG_CH")) : 32;
+        const uint32_t dec_SC = getenv("FAG_SC") ? atoi(getenv("FAG_SC")) : 1;
+        const uint32_t dec_wgs = getenv("FAG_WGS") ? atoi(getenv("FAG_WGS")) : 64;
+        const uint32_t dec_rsplit = getenv("FAG_RSPLIT") ? atoi(getenv("FAG_RSPLIT")) : 1;
+        const uint32_t dec_Br = qk_ratio / dec_rsplit;
+        const uint32_t dec_s_groups = FA_GQA_DEC_WG / std::max(1u, dec_Bc / dec_SC);
+        const uint32_t dec_br_pad = dec_s_groups * CEIL_DIV(dec_Br, std::max(1u, dec_s_groups));
+        const uint64_t dec_shmem = (uint64_t)dec_br_pad * dec_CH * 4 + dec_Bc * (dec_CH / 4 + 1) * 16 + dec_Br * dec_Bc * 4 + dec_Br * (8 + 3) * 4;
+        const bool dec_want = gqa_dec_env >= 0 ? gqa_dec_env != 0 :
+            (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture != INTEL_XE2 && (HSK > 256 || HSV > 256));
+        const bool use_gqa_dec = dec_want && ctx->device->fp16 && !kv_rows && !bias_indexed && !use_dequant_kv && !use_sparse &&
+            k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+            neq1 <= 8 && qk_ratio >= 2 && qk_ratio <= 32 && qk_ratio % dec_rsplit == 0 && qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1 && max_bias == 0.0f &&
+            HSK % dec_CH == 0 && HSV % 4 == 0 && HSV / 4 <= FA_GQA_DEC_WG && FA_GQA_DEC_WG % (HSV / 4) == 0 &&
+            dec_Bc % 32 == 0 && dec_Bc % dec_SC == 0 && (dec_Bc * dec_CH / 4) % FA_GQA_DEC_WG == 0 && FA_GQA_DEC_WG % (dec_Bc / dec_SC) == 0 && (dec_Bc / dec_SC) <= FA_GQA_DEC_WG &&
+            (nbq1 % 16) == 0 && (nbq2 % 16) == 0 && (nbq3 % 16) == 0 &&
+            (k_stride % 4) == 0 && (v_stride % 4) == 0 && ((nbk2 | nbk3 | nbv2 | nbv3) % 8) == 0 &&
+            dec_shmem <= ctx->device->properties.limits.maxComputeSharedMemorySize;
+
+        if (use_gqa_dec) {
+            const uint32_t flags = (mask ? 2u : 0u) | (logit_softcap != 0.0f ? 4u : 0u) | (getenv("FAG_DBG") ? atoi(getenv("FAG_DBG")) : 0) | (dec_SC << 16);
+            const std::array<uint32_t, 6> key = { HSK, HSV, dec_Br, dec_Bc, dec_CH, flags };
+            vk_pipeline pipeline;
+            {
+                std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
+                auto & pipelines = ctx->device->pipeline_fa_gqa_dec;
+                auto it = pipelines.find(key);
+                if (it != pipelines.end()) {
+                    pipeline = it->second;
+                } else {
+                    pipelines[key] = pipeline = std::make_shared<vk_pipeline_struct>();
+                }
+            }
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+            const uint32_t n_wg_base = (uint32_t)(neq1 * nek2 * dec_rsplit * neq3);
+            const uint32_t n_tiles = CEIL_DIV(KV, dec_Bc);
+            uint32_t split_k = std::min(std::max(1u, dec_wgs / n_wg_base), n_tiles);
+            const uint32_t split_kv = CEIL_DIV(n_tiles, split_k) * dec_Bc;
+            split_k = CEIL_DIV(KV, split_kv);
+
+            const uint64_t split_k_size = split_k > 1 ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
+            GGML_ASSERT(split_k_size <= ctx->device->properties.limits.maxStorageBufferRange);
+            if (ctx->prealloc_size_split_k < split_k_size) {
+                ctx->prealloc_size_split_k = split_k_size;
+                ggml_vk_preallocate_buffers(ctx, subctx);
+            }
+
+            const vk_flash_attn_push_constants pc = { (uint32_t)neq1, KV,
+                                                      (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3,
+                                                      (uint32_t)neq2, (uint32_t)neq3,
+                                                      (uint32_t)nek2, (uint32_t)nek3,
+                                                      (uint32_t)nev2, (uint32_t)nev3,
+                                                      nem1, nem2, nem3,
+                                                      q_stride, (uint32_t)nbq2, (uint32_t)nbq3,
+                                                      k_stride, (uint32_t)nbk2, (uint32_t)nbk3,
+                                                      v_stride, (uint32_t)nbv2, (uint32_t)nbv3,
+                                                      scale, 0.0f, logit_softcap,
+                                                      (uint32_t)(sinks != nullptr) << 24, 0.0f, 0.0f,
+                                                      dec_Br, split_kv, split_k };
+
+            vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, q);
+            vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, k);
+            vk_subbuffer v_buf = ggml_vk_tensor_subbuffer(ctx, v);
+            vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
+            vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
+            vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
+
+            const std::array<uint32_t, 3> wgs = { split_k * (uint32_t)neq1, (uint32_t)neq2 / dec_Br, (uint32_t)neq3 };
+            if (split_k > 1) {
+                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
+                if (ctx->prealloc_split_k_need_sync) {
+                    ggml_vk_sync_buffers(ctx, subctx);
+                }
+                vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                          {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, q_buf, q_buf}, pc, wgs);
+                ggml_vk_sync_buffers(ctx, subctx);
+                const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
+                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                                          {split_k_buf, sinks_buf, dst_buf},
+                                          pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
+                ctx->prealloc_split_k_need_sync = true;
+            } else {
+                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                          {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, q_buf, q_buf}, pc, wgs);
+            }
+            return;
+        }
     }
     auto fa_aligned = [&](const vk_fa_tuning_params & tp) {
         // CM2 decoded K/V strides count whole blocks and do not need to be multiples of eight blocks.
@@ -9835,7 +9973,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
     } else if (gqa_ratio > 1) {
-        split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+        // Intel Xe1 needs more splits to fill the GPU with large head sizes (MLA), where few rows fit per workgroup
+        const uint32_t gqa_split_mult = (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture != INTEL_XE2 && (HSK > 256 || HSV > 256)) ? (getenv("FA_SPLITM") ? atoi(getenv("FA_SPLITM")) : 8) : 2;
+        split_k = shader_core_count * gqa_split_mult / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
